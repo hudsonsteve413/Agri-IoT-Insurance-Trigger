@@ -1,0 +1,299 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_UNAUTHORIZED (err u100))
+(define-constant ERR_POLICY_NOT_FOUND (err u101))
+(define-constant ERR_INSUFFICIENT_FUNDS (err u102))
+(define-constant ERR_POLICY_EXPIRED (err u103))
+(define-constant ERR_POLICY_ALREADY_CLAIMED (err u104))
+(define-constant ERR_INVALID_ORACLE (err u105))
+(define-constant ERR_THRESHOLD_NOT_MET (err u106))
+(define-constant ERR_POLICY_ACTIVE (err u107))
+
+(define-data-var policy-counter uint u0)
+(define-data-var oracle-counter uint u0)
+
+(define-map policies
+  { policy-id: uint }
+  {
+    farmer: principal,
+    premium-paid: uint,
+    coverage-amount: uint,
+    start-block: uint,
+    end-block: uint,
+    rainfall-threshold: uint,
+    yield-threshold: uint,
+    claimed: bool,
+    active: bool
+  }
+)
+
+(define-map oracles
+  { oracle-id: uint }
+  {
+    oracle-address: principal,
+    active: bool,
+    data-type: (string-ascii 20)
+  }
+)
+
+(define-map iot-data
+  { oracle-id: uint, data-block: uint }
+  {
+    rainfall: uint,
+    yield: uint,
+    temperature: uint,
+    timestamp: uint
+  }
+)
+
+(define-map farmer-policies
+  { farmer: principal }
+  { policy-ids: (list 50 uint) }
+)
+
+(define-public (register-oracle (oracle-address principal) (data-type (string-ascii 20)))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (let ((oracle-id (+ (var-get oracle-counter) u1)))
+      (var-set oracle-counter oracle-id)
+      (map-set oracles
+        { oracle-id: oracle-id }
+        {
+          oracle-address: oracle-address,
+          active: true,
+          data-type: data-type
+        }
+      )
+      (ok oracle-id)
+    )
+  )
+)
+
+(define-public (deactivate-oracle (oracle-id uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (match (map-get? oracles { oracle-id: oracle-id })
+      oracle-data (begin
+        (map-set oracles
+          { oracle-id: oracle-id }
+          (merge oracle-data { active: false })
+        )
+        (ok true)
+      )
+      ERR_INVALID_ORACLE
+    )
+  )
+)
+
+(define-public (submit-iot-data (oracle-id uint) (rainfall uint) (yield uint) (temperature uint))
+  (begin
+    (match (map-get? oracles { oracle-id: oracle-id })
+      oracle-data (begin
+        (asserts! (get active oracle-data) ERR_INVALID_ORACLE)
+        (asserts! (is-eq tx-sender (get oracle-address oracle-data)) ERR_UNAUTHORIZED)
+        (map-set iot-data
+          { oracle-id: oracle-id, data-block: stacks-block-height }
+          {
+            rainfall: rainfall,
+            yield: yield,
+            temperature: temperature,
+            timestamp: (unwrap-panic (get-stacks-block-info? time stacks-block-height))
+          }
+        )
+        (ok true)
+      )
+      ERR_INVALID_ORACLE
+    )
+  )
+)
+
+(define-public (create-policy (coverage-amount uint) (duration-blocks uint) (rainfall-threshold uint) (yield-threshold uint))
+  (let (
+    (policy-id (+ (var-get policy-counter) u1))
+    (premium (/ coverage-amount u10))
+  )
+    (asserts! (>= (stx-get-balance tx-sender) premium) ERR_INSUFFICIENT_FUNDS)
+    (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+    (var-set policy-counter policy-id)
+    (map-set policies
+      { policy-id: policy-id }
+      {
+        farmer: tx-sender,
+        premium-paid: premium,
+        coverage-amount: coverage-amount,
+        start-block: stacks-block-height,
+        end-block: (+ stacks-block-height duration-blocks),
+        rainfall-threshold: rainfall-threshold,
+        yield-threshold: yield-threshold,
+        claimed: false,
+        active: true
+      }
+    )
+    (let ((current-policies (default-to { policy-ids: (list) } (map-get? farmer-policies { farmer: tx-sender }))))
+      (map-set farmer-policies
+        { farmer: tx-sender }
+        { policy-ids: (unwrap-panic (as-max-len? (append (get policy-ids current-policies) policy-id) u50)) }
+      )
+    )
+    (ok policy-id)
+  )
+)
+
+(define-public (claim-insurance (policy-id uint) (oracle-id uint) (data-block uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy-data (begin
+      (asserts! (is-eq tx-sender (get farmer policy-data)) ERR_UNAUTHORIZED)
+      (asserts! (get active policy-data) ERR_POLICY_NOT_FOUND)
+      (asserts! (not (get claimed policy-data)) ERR_POLICY_ALREADY_CLAIMED)
+      (asserts! (<= stacks-block-height (get end-block policy-data)) ERR_POLICY_EXPIRED)
+      (match (map-get? iot-data { oracle-id: oracle-id, data-block: data-block })
+        iot-reading (begin
+          (let (
+            (rainfall-triggered (< (get rainfall iot-reading) (get rainfall-threshold policy-data)))
+            (yield-triggered (< (get yield iot-reading) (get yield-threshold policy-data)))
+          )
+            (asserts! (or rainfall-triggered yield-triggered) ERR_THRESHOLD_NOT_MET)
+            (map-set policies
+              { policy-id: policy-id }
+              (merge policy-data { claimed: true, active: false })
+            )
+            (try! (as-contract (stx-transfer? (get coverage-amount policy-data) tx-sender (get farmer policy-data))))
+            (ok (get coverage-amount policy-data))
+          )
+        )
+        ERR_INVALID_ORACLE
+      )
+    )
+    ERR_POLICY_NOT_FOUND
+  )
+)
+
+(define-public (cancel-policy (policy-id uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy-data (begin
+      (asserts! (is-eq tx-sender (get farmer policy-data)) ERR_UNAUTHORIZED)
+      (asserts! (get active policy-data) ERR_POLICY_NOT_FOUND)
+      (asserts! (not (get claimed policy-data)) ERR_POLICY_ALREADY_CLAIMED)
+      (map-set policies
+        { policy-id: policy-id }
+        (merge policy-data { active: false })
+      )
+      (let ((refund-amount (/ (get premium-paid policy-data) u2)))
+        (try! (as-contract (stx-transfer? refund-amount tx-sender (get farmer policy-data))))
+        (ok refund-amount)
+      )
+    )
+    ERR_POLICY_NOT_FOUND
+  )
+)
+
+(define-read-only (get-policy (policy-id uint))
+  (map-get? policies { policy-id: policy-id })
+)
+
+(define-read-only (get-oracle (oracle-id uint))
+  (map-get? oracles { oracle-id: oracle-id })
+)
+
+(define-read-only (get-iot-data (oracle-id uint) (data-block uint))
+  (map-get? iot-data { oracle-id: oracle-id, data-block: data-block })
+)
+
+(define-read-only (get-farmer-policies (farmer principal))
+  (map-get? farmer-policies { farmer: farmer })
+)
+
+(define-read-only (get-policy-count)
+  (var-get policy-counter)
+)
+
+(define-read-only (get-oracle-count)
+  (var-get oracle-counter)
+)
+
+(define-read-only (check-claim-eligibility (policy-id uint) (oracle-id uint) (data-block uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy-data (begin
+      (match (map-get? iot-data { oracle-id: oracle-id, data-block: data-block })
+        iot-reading (begin
+          (let (
+            (rainfall-triggered (< (get rainfall iot-reading) (get rainfall-threshold policy-data)))
+            (yield-triggered (< (get yield iot-reading) (get yield-threshold policy-data)))
+          )
+            (ok {
+              eligible: (or rainfall-triggered yield-triggered),
+              rainfall-triggered: rainfall-triggered,
+              yield-triggered: yield-triggered,
+              current-rainfall: (get rainfall iot-reading),
+              current-yield: (get yield iot-reading)
+            })
+          )
+        )
+        ERR_INVALID_ORACLE
+      )
+    )
+    ERR_POLICY_NOT_FOUND
+  )
+)
+
+(define-public (fund-contract)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (stx-transfer? u1000000 tx-sender (as-contract tx-sender))
+  )
+)
+
+(define-read-only (get-contract-balance)
+  (stx-get-balance (as-contract tx-sender))
+)
+
+(define-read-only (get-current-block)
+  stacks-block-height
+)
+
+(define-public (emergency-withdraw)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (let ((balance (stx-get-balance (as-contract tx-sender))))
+      (try! (as-contract (stx-transfer? balance tx-sender CONTRACT_OWNER)))
+      (ok balance)
+    )
+  )
+)
+
+(define-read-only (get-latest-iot-data (oracle-id uint))
+  (let ((current-block stacks-block-height))
+    (map-get? iot-data { oracle-id: oracle-id, data-block: current-block })
+  )
+)
+
+(define-public (batch-submit-data (oracle-id uint) (data-entries (list 10 { rainfall: uint, yield: uint, temperature: uint })))
+  (begin
+    (match (map-get? oracles { oracle-id: oracle-id })
+      oracle-data (begin
+        (asserts! (get active oracle-data) ERR_INVALID_ORACLE)
+        (asserts! (is-eq tx-sender (get oracle-address oracle-data)) ERR_UNAUTHORIZED)
+        (fold process-data-entry data-entries { oracle-id: oracle-id, block-offset: u0 })
+        (ok true)
+      )
+      ERR_INVALID_ORACLE
+    )
+  )
+)
+
+(define-private (process-data-entry (entry { rainfall: uint, yield: uint, temperature: uint }) (context { oracle-id: uint, block-offset: uint }))
+  (let (
+    (target-block (+ stacks-block-height (get block-offset context)))
+    (oracle-id (get oracle-id context))
+  )
+    (map-set iot-data
+      { oracle-id: oracle-id, data-block: target-block }
+      {
+        rainfall: (get rainfall entry),
+        yield: (get yield entry),
+        temperature: (get temperature entry),
+        timestamp: (unwrap-panic (get-stacks-block-info? time target-block))
+      }
+    )
+    { oracle-id: oracle-id, block-offset: (+ (get block-offset context) u1) }
+  )
+)
