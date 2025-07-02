@@ -7,6 +7,12 @@
 (define-constant ERR_INVALID_ORACLE (err u105))
 (define-constant ERR_THRESHOLD_NOT_MET (err u106))
 (define-constant ERR_POLICY_ACTIVE (err u107))
+(define-constant ERR_INSUFFICIENT_APPROVALS (err u108))
+(define-constant ERR_VALIDATOR_NOT_FOUND (err u109))
+(define-constant ERR_ALREADY_APPROVED (err u110))
+(define-constant MULTISIG_THRESHOLD u1000000)
+
+(define-data-var validator-counter uint u0)
 
 (define-data-var policy-counter uint u0)
 (define-data-var oracle-counter uint u0)
@@ -296,4 +302,81 @@
     )
     { oracle-id: oracle-id, block-offset: (+ (get block-offset context) u1) }
   )
+)
+
+
+(define-map validators
+  { validator-id: uint }
+  { validator-address: principal, active: bool, name: (string-ascii 30) }
+)
+
+(define-map policy-approvals
+  { policy-id: uint }
+  { required-approvals: uint, current-approvals: uint, approved-validators: (list 10 uint) }
+)
+
+(define-map validator-approvals
+  { policy-id: uint, validator-id: uint }
+  { approved: bool, approval-block: uint }
+)
+
+(define-public (add-validator (validator-address principal) (name (string-ascii 30)))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (let ((validator-id (+ (var-get validator-counter) u1)))
+      (var-set validator-counter validator-id)
+      (map-set validators
+        { validator-id: validator-id }
+        { validator-address: validator-address, active: true, name: name }
+      )
+      (ok validator-id)
+    )
+  )
+)
+
+(define-public (approve-high-value-claim (policy-id uint) (validator-id uint))
+  (begin
+    (match (map-get? validators { validator-id: validator-id })
+      validator-data (begin
+        (asserts! (get active validator-data) ERR_VALIDATOR_NOT_FOUND)
+        (asserts! (is-eq tx-sender (get validator-address validator-data)) ERR_UNAUTHORIZED)
+        (match (map-get? policies { policy-id: policy-id })
+          policy-data (begin
+            (asserts! (>= (get coverage-amount policy-data) MULTISIG_THRESHOLD) ERR_THRESHOLD_NOT_MET)
+            (asserts! (not (get approved (default-to { approved: false, approval-block: u0 } 
+              (map-get? validator-approvals { policy-id: policy-id, validator-id: validator-id })))) ERR_ALREADY_APPROVED)
+            (map-set validator-approvals
+              { policy-id: policy-id, validator-id: validator-id }
+              { approved: true, approval-block: stacks-block-height }
+            )
+            (let ((current-approval-data (default-to { required-approvals: u2, current-approvals: u0, approved-validators: (list) }
+                    (map-get? policy-approvals { policy-id: policy-id }))))
+              (map-set policy-approvals
+                { policy-id: policy-id }
+                { 
+                  required-approvals: (get required-approvals current-approval-data),
+                  current-approvals: (+ (get current-approvals current-approval-data) u1),
+                  approved-validators: (unwrap-panic (as-max-len? (append (get approved-validators current-approval-data) validator-id) u10))
+                }
+              )
+            )
+            (ok true)
+          )
+          ERR_POLICY_NOT_FOUND
+        )
+      )
+      ERR_VALIDATOR_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (check-multisig-approval (policy-id uint))
+  (match (map-get? policy-approvals { policy-id: policy-id })
+    approval-data (ok (>= (get current-approvals approval-data) (get required-approvals approval-data)))
+    (ok false)
+  )
+)
+
+(define-read-only (get-approval-status (policy-id uint))
+  (map-get? policy-approvals { policy-id: policy-id })
 )
