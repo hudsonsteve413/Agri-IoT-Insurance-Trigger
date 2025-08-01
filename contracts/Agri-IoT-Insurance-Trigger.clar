@@ -380,3 +380,112 @@
 (define-read-only (get-approval-status (policy-id uint))
   (map-get? policy-approvals { policy-id: policy-id })
 )
+
+(define-map farmer-reputation
+  { farmer: principal }
+  { 
+    total-policies: uint,
+    total-claims: uint,
+    total-premiums: uint,
+    successful-claims: uint,
+    reputation-score: uint
+  }
+)
+
+(define-map oracle-reputation
+  { oracle-id: uint }
+  {
+    data-submissions: uint,
+    disputed-submissions: uint,
+    accuracy-score: uint,
+    last-submission: uint
+  }
+)
+
+(define-map policy-analytics
+  { policy-id: uint }
+  {
+    risk-score: uint,
+    actual-outcome: (optional bool),
+    claim-timestamp: (optional uint),
+    performance-rating: uint
+  }
+)
+
+(define-public (update-farmer-reputation (farmer principal) (policy-claimed bool) (premium-amount uint))
+  (let (
+    (current-rep (default-to 
+      { total-policies: u0, total-claims: u0, total-premiums: u0, successful-claims: u0, reputation-score: u1000 }
+      (map-get? farmer-reputation { farmer: farmer })
+    ))
+  )
+    (map-set farmer-reputation
+      { farmer: farmer }
+      {
+        total-policies: (+ (get total-policies current-rep) u1),
+        total-claims: (+ (get total-claims current-rep) (if policy-claimed u1 u0)),
+        total-premiums: (+ (get total-premiums current-rep) premium-amount),
+        successful-claims: (+ (get successful-claims current-rep) (if policy-claimed u1 u0)),
+        reputation-score: (calculate-farmer-score 
+          (+ (get total-policies current-rep) u1)
+          (+ (get total-claims current-rep) (if policy-claimed u1 u0))
+        )
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-oracle-reputation (oracle-id uint))
+  (let (
+    (current-rep (default-to 
+      { data-submissions: u0, disputed-submissions: u0, accuracy-score: u1000, last-submission: u0 }
+      (map-get? oracle-reputation { oracle-id: oracle-id })
+    ))
+  )
+    (map-set oracle-reputation
+      { oracle-id: oracle-id }
+      {
+        data-submissions: (+ (get data-submissions current-rep) u1),
+        disputed-submissions: (get disputed-submissions current-rep),
+        accuracy-score: (get accuracy-score current-rep),
+        last-submission: stacks-block-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (calculate-farmer-score (total-policies uint) (total-claims uint))
+  (if (is-eq total-policies u0)
+    u1000
+    (let ((claim-rate (/ (* total-claims u1000) total-policies)))
+      (if (< claim-rate u200) u1200
+        (if (< claim-rate u400) u1000
+          (if (< claim-rate u600) u800 u600)
+        )
+      )
+    )
+  )
+)
+
+(define-read-only (get-farmer-reputation (farmer principal))
+  (map-get? farmer-reputation { farmer: farmer })
+)
+
+(define-read-only (get-oracle-reputation (oracle-id uint))
+  (map-get? oracle-reputation { oracle-id: oracle-id })
+)
+
+(define-read-only (calculate-dynamic-premium (coverage-amount uint) (farmer principal))
+  (let (
+    (base-premium (/ coverage-amount u10))
+    (farmer-rep (get reputation-score 
+      (default-to { total-policies: u0, total-claims: u0, total-premiums: u0, successful-claims: u0, reputation-score: u1000 }
+        (map-get? farmer-reputation { farmer: farmer })
+      )
+    ))
+  )
+    (/ (* base-premium farmer-rep) u1000)
+  )
+)
