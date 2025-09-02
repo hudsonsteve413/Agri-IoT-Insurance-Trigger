@@ -12,6 +12,12 @@
 (define-constant ERR_ALREADY_APPROVED (err u110))
 (define-constant MULTISIG_THRESHOLD u1000000)
 
+(define-constant ERR_NO_STAKE (err u111))
+(define-constant ERR_INSUFFICIENT_STAKE (err u112))
+(define-constant ERR_REWARDS_NOT_READY (err u113))
+(define-constant MIN_STAKE_AMOUNT u50000)
+(define-constant REWARD_RATE_PER_BLOCK u10)
+
 (define-data-var validator-counter uint u0)
 
 (define-data-var policy-counter uint u0)
@@ -487,5 +493,95 @@
     ))
   )
     (/ (* base-premium farmer-rep) u1000)
+  )
+)
+
+(define-map policy-stakes
+  { policy-id: uint }
+  {
+    staked-amount: uint,
+    stake-block: uint,
+    farmer: principal,
+    last-reward-claim: uint
+  }
+)
+
+(define-public (stake-policy (policy-id uint) (stake-amount uint))
+  (begin
+    (asserts! (>= stake-amount MIN_STAKE_AMOUNT) ERR_INSUFFICIENT_FUNDS)
+    (match (map-get? policies { policy-id: policy-id })
+      policy-data (begin
+        (asserts! (is-eq tx-sender (get farmer policy-data)) ERR_UNAUTHORIZED)
+        (asserts! (get active policy-data) ERR_POLICY_NOT_FOUND)
+        (asserts! (>= (stx-get-balance tx-sender) stake-amount) ERR_INSUFFICIENT_FUNDS)
+        (try! (stx-transfer? stake-amount tx-sender (as-contract tx-sender)))
+        (map-set policy-stakes
+          { policy-id: policy-id }
+          {
+            staked-amount: stake-amount,
+            stake-block: stacks-block-height,
+            farmer: tx-sender,
+            last-reward-claim: stacks-block-height
+          }
+        )
+        (ok stake-amount)
+      )
+      ERR_POLICY_NOT_FOUND
+    )
+  )
+)
+
+(define-public (unstake-policy (policy-id uint))
+  (match (map-get? policy-stakes { policy-id: policy-id })
+    stake-data (begin
+      (asserts! (is-eq tx-sender (get farmer stake-data)) ERR_UNAUTHORIZED)
+      (let ((staked-amount (get staked-amount stake-data)))
+        (map-delete policy-stakes { policy-id: policy-id })
+        (try! (as-contract (stx-transfer? staked-amount tx-sender (get farmer stake-data))))
+        (ok staked-amount)
+      )
+    )
+    ERR_NO_STAKE
+  )
+)
+
+(define-public (claim-stake-rewards (policy-id uint))
+  (match (map-get? policy-stakes { policy-id: policy-id })
+    stake-data (begin
+      (asserts! (is-eq tx-sender (get farmer stake-data)) ERR_UNAUTHORIZED)
+      (let ((rewards (unwrap-panic (calculate-stake-rewards policy-id))))
+        (asserts! (> rewards u0) ERR_REWARDS_NOT_READY)
+        (map-set policy-stakes
+          { policy-id: policy-id }
+          (merge stake-data { last-reward-claim: stacks-block-height })
+        )
+        (try! (as-contract (stx-transfer? rewards tx-sender (get farmer stake-data))))
+        (ok rewards)
+      )
+    )
+    ERR_NO_STAKE
+  )
+)
+
+(define-read-only (calculate-stake-rewards (policy-id uint))
+  (match (map-get? policy-stakes { policy-id: policy-id })
+    stake-data (let (
+      (blocks-staked (- stacks-block-height (get last-reward-claim stake-data)))
+      (staked-amount (get staked-amount stake-data))
+    )
+      (ok (/ (* staked-amount blocks-staked REWARD_RATE_PER_BLOCK) u1000000))
+    )
+    ERR_NO_STAKE
+  )
+)
+
+(define-read-only (get-policy-stake (policy-id uint))
+  (map-get? policy-stakes { policy-id: policy-id })
+)
+
+(define-read-only (get-total-staked-amount (policy-id uint))
+  (match (map-get? policy-stakes { policy-id: policy-id })
+    stake-data (ok (get staked-amount stake-data))
+    (ok u0)
   )
 )
