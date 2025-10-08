@@ -18,6 +18,11 @@
 (define-constant MIN_STAKE_AMOUNT u50000)
 (define-constant REWARD_RATE_PER_BLOCK u10)
 
+
+(define-constant ERR_POLICY_NOT_EXPIRED (err u114))
+(define-constant ERR_RENEWAL_WINDOW_CLOSED (err u115))
+(define-constant RENEWAL_WINDOW_BLOCKS u144)
+
 (define-data-var validator-counter uint u0)
 
 (define-data-var policy-counter uint u0)
@@ -583,5 +588,96 @@
   (match (map-get? policy-stakes { policy-id: policy-id })
     stake-data (ok (get staked-amount stake-data))
     (ok u0)
+  )
+)
+
+(define-map policy-renewals
+  { policy-id: uint }
+  {
+    renewed-from: (optional uint),
+    renewal-count: uint,
+    original-policy: uint,
+    last-renewal-block: uint
+  }
+)
+
+(define-public (renew-policy (policy-id uint) (duration-blocks uint) (new-rainfall-threshold uint) (new-yield-threshold uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy-data (begin
+      (asserts! (is-eq tx-sender (get farmer policy-data)) ERR_UNAUTHORIZED)
+      (asserts! (get active policy-data) ERR_POLICY_NOT_FOUND)
+      (asserts! (not (get claimed policy-data)) ERR_POLICY_ALREADY_CLAIMED)
+      (let (
+        (blocks-until-expiry (if (> (get end-block policy-data) stacks-block-height)
+          (- (get end-block policy-data) stacks-block-height)
+          u0
+        ))
+        (renewal-premium (calculate-dynamic-premium (get coverage-amount policy-data) tx-sender))
+      )
+        (asserts! (<= blocks-until-expiry RENEWAL_WINDOW_BLOCKS) ERR_RENEWAL_WINDOW_CLOSED)
+        (asserts! (>= (stx-get-balance tx-sender) renewal-premium) ERR_INSUFFICIENT_FUNDS)
+        (try! (stx-transfer? renewal-premium tx-sender (as-contract tx-sender)))
+        (let (
+          (new-policy-id (+ (var-get policy-counter) u1))
+          (current-renewal-data (default-to 
+            { renewed-from: none, renewal-count: u0, original-policy: policy-id, last-renewal-block: u0 }
+            (map-get? policy-renewals { policy-id: policy-id })
+          ))
+          (original-root (if (is-eq (get renewal-count current-renewal-data) u0) 
+            policy-id 
+            (get original-policy current-renewal-data)
+          ))
+        )
+          (var-set policy-counter new-policy-id)
+          (map-set policies
+            { policy-id: new-policy-id }
+            {
+              farmer: tx-sender,
+              premium-paid: renewal-premium,
+              coverage-amount: (get coverage-amount policy-data),
+              start-block: (get end-block policy-data),
+              end-block: (+ (get end-block policy-data) duration-blocks),
+              rainfall-threshold: new-rainfall-threshold,
+              yield-threshold: new-yield-threshold,
+              claimed: false,
+              active: true
+            }
+          )
+          (map-set policy-renewals
+            { policy-id: new-policy-id }
+            {
+              renewed-from: (some policy-id),
+              renewal-count: (+ (get renewal-count current-renewal-data) u1),
+              original-policy: original-root,
+              last-renewal-block: stacks-block-height
+            }
+          )
+          (ok new-policy-id)
+        )
+      )
+    )
+    ERR_POLICY_NOT_FOUND
+  )
+)
+
+(define-read-only (get-renewal-info (policy-id uint))
+  (map-get? policy-renewals { policy-id: policy-id })
+)
+
+(define-read-only (is-renewable (policy-id uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy-data (let (
+      (blocks-until-expiry (if (> (get end-block policy-data) stacks-block-height)
+        (- (get end-block policy-data) stacks-block-height)
+        u0
+      ))
+    )
+      (ok (and 
+        (get active policy-data)
+        (not (get claimed policy-data))
+        (<= blocks-until-expiry RENEWAL_WINDOW_BLOCKS)
+      ))
+    )
+    ERR_POLICY_NOT_FOUND
   )
 )
