@@ -681,3 +681,90 @@
     ERR_POLICY_NOT_FOUND
   )
 )
+
+
+(define-public (claim-partial-insurance (policy-id uint) (oracle-id uint) (data-block uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy-data (begin
+      (asserts! (is-eq tx-sender (get farmer policy-data)) ERR_UNAUTHORIZED)
+      (asserts! (get active policy-data) ERR_POLICY_NOT_FOUND)
+      (asserts! (not (get claimed policy-data)) ERR_POLICY_ALREADY_CLAIMED)
+      (asserts! (<= stacks-block-height (get end-block policy-data)) ERR_POLICY_EXPIRED)
+      (match (map-get? iot-data { oracle-id: oracle-id, data-block: data-block })
+        iot-reading (begin
+          (let (
+            (rainfall-deficit (if (< (get rainfall iot-reading) (get rainfall-threshold policy-data))
+              (- (get rainfall-threshold policy-data) (get rainfall iot-reading))
+              u0
+            ))
+            (yield-deficit (if (< (get yield iot-reading) (get yield-threshold policy-data))
+              (- (get yield-threshold policy-data) (get yield iot-reading))
+              u0
+            ))
+            (rainfall-severity (if (> (get rainfall-threshold policy-data) u0)
+              (/ (* rainfall-deficit u100) (get rainfall-threshold policy-data))
+              u0
+            ))
+            (yield-severity (if (> (get yield-threshold policy-data) u0)
+              (/ (* yield-deficit u100) (get yield-threshold policy-data))
+              u0
+            ))
+            (max-severity (if (> rainfall-severity yield-severity) rainfall-severity yield-severity))
+            (payout-percentage (if (> max-severity u100) u100 max-severity))
+            (payout-amount (/ (* (get coverage-amount policy-data) payout-percentage) u100))
+          )
+            (asserts! (> payout-amount u0) ERR_THRESHOLD_NOT_MET)
+            (map-set policies
+              { policy-id: policy-id }
+              (merge policy-data { claimed: true, active: false })
+            )
+            (try! (as-contract (stx-transfer? payout-amount tx-sender (get farmer policy-data))))
+            (ok payout-amount)
+          )
+        )
+        ERR_INVALID_ORACLE
+      )
+    )
+    ERR_POLICY_NOT_FOUND
+  )
+)
+
+(define-read-only (calculate-severity-payout (policy-id uint) (oracle-id uint) (data-block uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy-data (begin
+      (match (map-get? iot-data { oracle-id: oracle-id, data-block: data-block })
+        iot-reading (begin
+          (let (
+            (rainfall-deficit (if (< (get rainfall iot-reading) (get rainfall-threshold policy-data))
+              (- (get rainfall-threshold policy-data) (get rainfall iot-reading))
+              u0
+            ))
+            (yield-deficit (if (< (get yield iot-reading) (get yield-threshold policy-data))
+              (- (get yield-threshold policy-data) (get yield iot-reading))
+              u0
+            ))
+            (rainfall-severity (if (> (get rainfall-threshold policy-data) u0)
+              (/ (* rainfall-deficit u100) (get rainfall-threshold policy-data))
+              u0
+            ))
+            (yield-severity (if (> (get yield-threshold policy-data) u0)
+              (/ (* yield-deficit u100) (get yield-threshold policy-data))
+              u0
+            ))
+            (max-severity (if (> rainfall-severity yield-severity) rainfall-severity yield-severity))
+            (payout-percentage (if (> max-severity u100) u100 max-severity))
+          )
+            (ok {
+              rainfall-severity: rainfall-severity,
+              yield-severity: yield-severity,
+              payout-percentage: payout-percentage,
+              estimated-payout: (/ (* (get coverage-amount policy-data) payout-percentage) u100)
+            })
+          )
+        )
+        ERR_INVALID_ORACLE
+      )
+    )
+    ERR_POLICY_NOT_FOUND
+  )
+)
